@@ -8,7 +8,6 @@ from ._functions import (
     TILE_OVERLAP,
     TILE_SIZE,
     VECTOR_DRIVER,
-    delete_all_features_from_layer,
     find_or_create_field,
     flood_mask,
     get_extent,
@@ -29,6 +28,18 @@ def field_name_without_puddles(type: str) -> str:
     return f"max_waterdiepte_gebiedsbreed_excl_kleine_plassen_{type}"
 
 
+def _grid(ds):
+    return ds.RasterXSize, ds.RasterYSize, ds.GetGeoTransform()
+
+
+def _periods_by_grid(rasters):
+    """Only rasters with the same pixel coordinates can share a tile or building mask."""
+    groups = {}
+    for period, raster in rasters.items():
+        groups.setdefault(_grid(raster), []).append(period)
+    return groups.values()
+
+
 def classify_water_height(
     buildings_layer: ogr.Layer,
     t10_with_puddles: gdal.Dataset,
@@ -41,46 +52,44 @@ def classify_water_height(
     qgis_feedback=None,
 ):
 
-    t10_index = find_or_create_field(buildings_layer, f"{field_name}_t10", ogr.OFTString)
-    t25_index = find_or_create_field(buildings_layer, f"{field_name}_t25", ogr.OFTString)
-    t100_index = find_or_create_field(buildings_layer, f"{field_name}_t100", ogr.OFTString)
+    with_puddles = {"t10": t10_with_puddles, "t25": t25_with_puddles, "t100": t100_with_puddles}
+    without_puddles = {"t10": t10, "t25": t25, "t100": t100}
 
-    wdp_t10_index = find_or_create_field(buildings_layer, field_name_with_puddles("t10"), ogr.OFTReal)
-    wdp_t25_index = find_or_create_field(buildings_layer, field_name_with_puddles("t25"), ogr.OFTReal)
-    wdp_t100_index = find_or_create_field(buildings_layer, field_name_with_puddles("t100"), ogr.OFTReal)
+    for periods in _periods_by_grid(with_puddles):
+        masks = {name: (with_puddles[name], without_puddles[name]) for name in periods}
+        _classify_grid(buildings_layer, masks, field_name, qgis_feedback)
 
-    wd_t10_index = find_or_create_field(buildings_layer, field_name_without_puddles("t10"), ogr.OFTReal)
-    wd_t25_index = find_or_create_field(buildings_layer, field_name_without_puddles("t25"), ogr.OFTReal)
-    wd_t100_index = find_or_create_field(buildings_layer, field_name_without_puddles("t100"), ogr.OFTReal)
 
-    inv_gt = gdal.InvGeoTransform(t10.GetGeoTransform())
-    gt = t10.GetGeoTransform()
-
-    t10_band_with_puddles: gdal.Band = t10_with_puddles.GetRasterBand(1)
-    t25_band_with_puddles: gdal.Band = t25_with_puddles.GetRasterBand(1)
-    t100_band_with_puddles: gdal.Band = t100_with_puddles.GetRasterBand(1)
-
-    t10_band: gdal.Band = t10.GetRasterBand(1)
-    t25_band: gdal.Band = t25.GetRasterBand(1)
-    t100_band: gdal.Band = t100.GetRasterBand(1)
+def _classify_grid(buildings_layer, masks, field_name, qgis_feedback):
+    """Rasterize each buffered footprint once per distinct grid, using its own origin and extent."""
+    raster = next(iter(masks.values()))[0]
+    width, height, gt = _grid(raster)
+    inv_gt = gdal.InvGeoTransform(gt)
+    classes = {p: find_or_create_field(buildings_layer, f"{field_name}_{p}", ogr.OFTString) for p in masks}
+    depths = {p: find_or_create_field(buildings_layer, field_name_with_puddles(p)) for p in masks}
+    filtered_depths = {p: find_or_create_field(buildings_layer, field_name_without_puddles(p)) for p in masks}
+    bands = {}
+    for period, (wet, filtered) in masks.items():
+        if _grid(wet) != _grid(filtered):
+            raise ValueError(f"Water depth masks for {period} must share a grid")
+        bands[period] = wet.GetRasterBand(1), filtered.GetRasterBand(1)
 
     memory_ds: ogr.DataSource = VECTOR_DRIVER.CreateDataSource("ds")
     memory_layer: ogr.Layer = memory_ds.CreateLayer("geometry_layer", buildings_layer.GetSpatialRef(), ogr.wkbPolygon)
 
-    raster_bbox = get_extent(t10)
+    raster_bbox = get_extent(raster)
 
     buildings_layer.SetSpatialFilter(raster_bbox)
 
     feature: ogr.Feature
-    i = 0
     for feature in buildings_layer:
-        if qgis_feedback is not None:
-            if qgis_feedback.isCanceled():
-                break
+        if qgis_feedback is not None and qgis_feedback.isCanceled():
+            break
 
-        delete_all_features_from_layer(memory_layer)
-
-        geom: ogr.Geometry = feature.GetGeometryRef().Buffer(1)
+        geometry = feature.GetGeometryRef()
+        if geometry is None or geometry.IsEmpty():
+            continue
+        geom = geometry.Buffer(1)
 
         if not raster_bbox.Intersect(geom):
             continue
@@ -90,21 +99,19 @@ def classify_water_height(
 
         minX, maxX, minY, maxY = geom.GetEnvelope()
 
-        new_feature: ogr.Feature = ogr.Feature(memory_layer.GetLayerDefn())
-        new_feature.SetGeometry(geom)
-        memory_layer.SetFeature(new_feature)
         rMinX, rMinY = raster_coordinates(minX, maxY, inv_gt)
-        rMaxX, rMaxY = raster_coordinates(maxX, minY, inv_gt, False)
+        last_col, last_row = raster_coordinates(maxX, minY, inv_gt)
 
-        # raster_coordinates does not know where the edge
-        # of the raster is, we need to do some limiting
-        width, height = t10.RasterXSize, t10.RasterYSize
-        rMaxX = min(rMaxX, width - 1)
-        rMaxY = min(rMaxY, height - 1)
-
-        if int(rMaxX - rMinX) == 0 or int(rMaxY - rMinY) == 0:
+        # Let ALL_TOUCHED decide which boundary pixels count, including
+        # footprints on exact pixel lines. ReadAsArray uses exclusive ends.
+        rMinX, rMinY = max(0, rMinX), max(0, rMinY)
+        rMaxX, rMaxY = min(width, last_col + 1), min(height, last_row + 1)
+        if rMinX >= rMaxX or rMinY >= rMaxY:
             continue
 
+        new_feature = ogr.Feature(memory_layer.GetLayerDefn())
+        new_feature.SetGeometry(geom)
+        memory_layer.CreateFeature(new_feature)
         feature_raster_ds: gdal.Dataset = RASTER_DRIVER.Create(
             "geom_raster",
             int(rMaxX - rMinX),
@@ -114,7 +121,7 @@ def classify_water_height(
         )
         t_coords = world_coordinates(rMinX, rMinY, gt)
         feature_raster_ds.SetGeoTransform([t_coords[0], gt[1], gt[2], t_coords[1], gt[4], gt[5]])
-        feature_raster_ds.SetProjection(t10.GetProjection())
+        feature_raster_ds.SetProjection(raster.GetProjection())
 
         gdal.RasterizeLayer(
             feature_raster_ds,
@@ -124,59 +131,28 @@ def classify_water_height(
             options=["ALL_TOUCHED=TRUE"],
         )
 
+        memory_layer.DeleteFeature(new_feature.GetFID())
         feature_rasterized = feature_raster_ds.GetRasterBand(1).ReadAsArray()
 
-        t10_water_with_puddles = get_water_height_array(t10_band_with_puddles, rMinX, rMaxX, rMinY, rMaxY)
-        t25_water_with_puddles = get_water_height_array(t25_band_with_puddles, rMinX, rMaxX, rMinY, rMaxY)
-        t100_water_with_puddles = get_water_height_array(t100_band_with_puddles, rMinX, rMaxX, rMinY, rMaxY)
-
-        t10_water = get_water_height_array(t10_band, rMinX, rMaxX, rMinY, rMaxY)
-        t25_water = get_water_height_array(t25_band, rMinX, rMaxX, rMinY, rMaxY)
-        t100_water = get_water_height_array(t100_band, rMinX, rMaxX, rMinY, rMaxY)
-
-        wdp_t10_changed = set_field_if_higher(
-            feature, wdp_t10_index, float(np.max(t10_water_with_puddles * feature_rasterized))
-        )
-        wdp_t25_changed = set_field_if_higher(
-            feature, wdp_t25_index, float(np.max(t25_water_with_puddles * feature_rasterized))
-        )
-        wdp_t100_changed = set_field_if_higher(
-            feature, wdp_t100_index, float(np.max(t100_water_with_puddles * feature_rasterized))
-        )
-
-        wd_t10_changed = set_field_if_higher(feature, wd_t10_index, float(np.max(t10_water * feature_rasterized)))
-        wd_t25_changed = set_field_if_higher(feature, wd_t25_index, float(np.max(t25_water * feature_rasterized)))
-        wd_t100_changed = set_field_if_higher(feature, wd_t100_index, float(np.max(t100_water * feature_rasterized)))
-
-        if wdp_t10_changed or wd_t10_changed:
-            feature.SetField(
-                t10_index,
-                column_value(
-                    np.max(feature_rasterized * t10_water_with_puddles), np.max(feature_rasterized * t10_water)
-                ),
+        for period, (wet, filtered) in bands.items():
+            water = get_water_height_array(wet, rMinX, rMaxX, rMinY, rMaxY)
+            water_filtered = get_water_height_array(filtered, rMinX, rMaxX, rMinY, rMaxY)
+            changed = set_field_if_higher(feature, depths[period], float(np.max(water * feature_rasterized)))
+            filtered_changed = set_field_if_higher(
+                feature, filtered_depths[period], float(np.max(water_filtered * feature_rasterized))
             )
-
-        if wdp_t25_changed or wd_t25_changed:
-            feature.SetField(
-                t25_index,
-                column_value(
-                    np.max(feature_rasterized * t25_water_with_puddles), np.max(feature_rasterized * t25_water)
-                ),
-            )
-
-        if wdp_t100_changed or wd_t100_changed:
-            feature.SetField(
-                t100_index,
-                column_value(
-                    np.max(feature_rasterized * t100_water_with_puddles), np.max(feature_rasterized * t100_water)
-                ),
-            )
+            if changed or filtered_changed:
+                # Keep the maxima from all tiles when a building crosses a tile boundary.
+                feature.SetField(
+                    classes[period],
+                    column_value(
+                        feature.GetFieldAsDouble(depths[period]), feature.GetFieldAsDouble(filtered_depths[period])
+                    ),
+                )
 
         feature_set = buildings_layer.SetFeature(feature)
         if feature_set != 0:
             raise RuntimeError(f"Error while inserting Feature: {gdal.GetLastErrorMsg()}, {gdal.GetLastErrorNo()}")
-
-        i += 1
 
     buildings_layer.SetSpatialFilter(None)
 
@@ -208,90 +184,41 @@ def classify_area_wide_rain(buildings_path: Path, t10: Path, t25: Path, t100: Pa
 
     tmp_building_layer = None
 
-    t10_ds_whole: gdal.Dataset = gdal.Open(t10.as_posix())
-    t25_ds_whole: gdal.Dataset = gdal.Open(t25.as_posix())
-    t100_ds_whole: gdal.Dataset = gdal.Open(t100.as_posix())
-
-    rasterExtent = Extent.from_gdal_ds(t10_ds_whole)
-
-    tiles = rasterExtent.create_tiles(TILE_SIZE)
-
-    for i, tile in enumerate(tiles):
+    rasters = {"t10": gdal.Open(t10.as_posix()), "t25": gdal.Open(t25.as_posix()), "t100": gdal.Open(t100.as_posix())}
+    # Tile each coverage independently. A window from T10 may fall completely
+    # outside T25 or T100, even when all three have the same pixel size.
+    jobs = [
+        (tile, periods)
+        for periods in _periods_by_grid(rasters)
+        for tile in Extent.from_gdal_ds(rasters[periods[0]]).create_tiles(TILE_SIZE)
+    ]
+    for i, (tile, periods) in enumerate(jobs, start=1):
         buildings_layer.ResetReading()
-
         if qgis_feedback is None:
-            print_progress_bar(i + 1, len(tiles), "Tiles processed.")
+            print_progress_bar(i, len(jobs), "Tiles processed.")
 
         tile.buffer_by(TILE_OVERLAP)
+        masks = {}
+        for period in periods:
+            if qgis_feedback is not None and qgis_feedback.isCanceled():
+                return
+            part = tile.extract_from(rasters[period])
+            wet = flood_mask(part, only_water_height_above=0.02)
+            if qgis_feedback is not None and qgis_feedback.isCanceled():
+                return
+            filtered = flood_mask(part, only_water_height_above=0.02, minimal_area_of_water_pond=200)
+            masks[period] = wet, filtered
 
-        t10_ds = tile.extract_from(t10_ds_whole)
-        t25_ds = tile.extract_from(t25_ds_whole)
-        t100_ds = tile.extract_from(t100_ds_whole)
-
-        t10_masked_including_puddles = flood_mask(t10_ds, only_water_height_above=0.02)
-
-        if qgis_feedback:
+        _classify_grid(buildings_layer, masks, "gebiedsbreed", qgis_feedback)
+        if qgis_feedback is not None:
             if qgis_feedback.isCanceled():
                 return
-
-        t25_masked_including_puddles = flood_mask(t25_ds, only_water_height_above=0.02)
-
-        if qgis_feedback:
-            if qgis_feedback.isCanceled():
-                return
-
-        t100_masked_including_puddles = flood_mask(t100_ds, only_water_height_above=0.02)
-
-        if qgis_feedback:
-            if qgis_feedback.isCanceled():
-                return
-
-        t10_masked = flood_mask(t10_ds, only_water_height_above=0.02, minimal_area_of_water_pond=200)
-
-        if qgis_feedback:
-            if qgis_feedback.isCanceled():
-                return
-
-        t25_masked = flood_mask(t25_ds, only_water_height_above=0.02, minimal_area_of_water_pond=200)
-
-        if qgis_feedback:
-            if qgis_feedback.isCanceled():
-                return
-
-        t100_masked = flood_mask(t100_ds, only_water_height_above=0.02, minimal_area_of_water_pond=200)
-
-        if qgis_feedback:
-            if qgis_feedback.isCanceled():
-                return
-
-        classify_water_height(
-            buildings_layer,
-            t10_masked_including_puddles,
-            t25_masked_including_puddles,
-            t100_masked_including_puddles,
-            t10_masked,
-            t25_masked,
-            t100_masked,
-            field_name="gebiedsbreed",
-            qgis_feedback=qgis_feedback,
-        )
-
-        if qgis_feedback:
-            qgis_feedback.setProgress(((i + 1) / len(tiles)) * 100)
+            qgis_feedback.setProgress((i / len(jobs)) * 100)
 
     buildings_ds.CopyLayer(buildings_layer, buildings_layer.GetName(), ["OVERWRITE=YES"])
 
     buildings_layer = None
     buildings_ds = None
-    t10_ds = None
-    t25_ds = None
-    t100_ds = None
-    t10_masked_including_puddles = None
-    t25_masked_including_puddles = None
-    t100_masked_including_puddles = None
-    t10_masked = None
-    t25_masked = None
-    t100_masked = None
 
 
 if __name__ == "__main__":
